@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>для тебя 🌸</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+html,body{margin:0;height:100%;background:#000;overflow:hidden;touch-action:none}
+canvas{display:block;width:100%;height:100%}
+h1{position:fixed;left:0;right:0;top:calc(8% + env(safe-area-inset-top,0px));margin:0;text-align:center;color:#ddd;font:300 20px system-ui,sans-serif;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<h1>для тебя:</h1>
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) try { tg.ready(); tg.expand(); tg.setHeaderColor('#000000'); tg.setBackgroundColor('#000000'); tg.disableVerticalSwipes(); } catch (e) {}
+
+const WORD = 'люблю*';
+// [число лепестков, длина] — от сердцевины к краю
+const LAYERS = [[3,.42],[4,.56],[5,.72],[6,.88],[7,1.04]];
+const BLOW = 10.6, LOOP = 18; // когда начинает дуть и длина круга, сек
+const NU = 12, NV = 10, LEVELS = 32;
+const N = (NU+1)*(NV+1);
+const PX = new Float32Array(N), PY = new Float32Array(N), PZ = new Float32Array(N);
+const X = new Float32Array(N), Y = new Float32Array(N), S = new Float32Array(N);
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const atlas = document.createElement('canvas');
+const g1 = document.createElement('canvas'), g2 = document.createElement('canvas');
+let cw, ch, cols, rows, zb, sb, parts = [], gone, noise, core = [0,0], start = performance.now();
+
+const clamp = x => Math.max(0, Math.min(1, x));
+const ease = x => { x = clamp(x); return x*x*(3-2*x); };
+const mix = (a,b,t) => a + (b-a)*t;
+
+function color(s) {
+  const st = [[0,70,0,32],[.3,165,6,78],[.55,238,28,128],[.76,255,125,188],[1,255,245,250]];
+  let i = 1; while (s > st[i][0]) i++;
+  const a = st[i-1], b = st[i], t = (s-a[0])/(b[0]-a[0]);
+  return `rgb(${[1,2,3].map(k => mix(a[k],b[k],t)|0)})`;
+}
+
+function resize() {
+  const dpr = Math.min(devicePixelRatio || 1, 3);
+  cv.width = Math.max(300, innerWidth*dpr); cv.height = Math.max(300, innerHeight*dpr);
+  cw = Math.max(5, Math.round(Math.min(cv.width, cv.height*.72)/92));
+  ch = Math.round(cw*1.35);
+  cols = Math.ceil(cv.width/cw); rows = Math.ceil(cv.height/ch);
+  zb = new Float32Array(cols*rows); sb = new Float32Array(cols*rows);
+  atlas.width = cw*WORD.length; atlas.height = ch*LEVELS;
+  const a = atlas.getContext('2d');
+  a.font = `bold ${Math.round(cw*1.55)}px Menlo,Consolas,monospace`;
+  a.textAlign = 'center'; a.textBaseline = 'middle';
+  for (let l = 0; l < LEVELS; l++) {
+    a.fillStyle = color(l/(LEVELS-1));
+    [...WORD].forEach((c,i) => a.fillText(c, i*cw+cw/2, l*ch+ch/2, cw));
+  }
+  g1.width = cv.width/3; g1.height = cv.height/3;
+  g2.width = cv.width/9; g2.height = cv.height/9;
+  parts = []; gone = new Uint8Array(cols*rows);
+  noise = Float32Array.from({length: cols*rows}, Math.random);
+}
+
+// поворот вокруг оси цветка + наклон к зрителю
+function view(x, y, z, yaw) {
+  const c = Math.cos(yaw), s = Math.sin(yaw);
+  const xr = x*c - z*s, zr = x*s + z*c;
+  return [xr, y*.54 - zr*.84, y*.84 + zr*.54];
+}
+
+function toCell(p, size) {
+  const k = 4/(4 - p[2])*size;
+  return [(cv.width/2 + p[0]*k)/cw, (cv.height*.53 - p[1]*k)/ch];
+}
+
+function petal(layer, phi, b, yaw, size) {
+  const len = LAYERS[layer][1];
+  const tilt = mix(.06, .22 + layer*.24, b);
+  const curl = mix(-.55, -.5 + layer*.22, b);
+  const cup = mix(.8, .45, b);
+  const cp = Math.cos(phi), sp = Math.sin(phi);
+  for (let i = 0; i <= NU; i++) for (let j = 0; j <= NV; j++) {
+    const u = i/NU, v = j/NV*2-1, n = i*(NV+1)+j;
+    const a = tilt + curl*u*u;
+    const w = len*.52*Math.pow(Math.sin(Math.PI*(.1+u*.82)), .6);
+    const s = u*len*(1 - .22*v*v);
+    const c = v*v*w*cup;
+    const r = .03 + s*Math.sin(a) - Math.cos(a)*c;
+    const h = s*Math.cos(a) + Math.sin(a)*c - layer*.05 - .1;
+    const p = view(cp*r - sp*v*w, h, sp*r + cp*v*w, yaw);
+    PX[n] = p[0]; PY[n] = p[1]; PZ[n] = p[2];
+    [X[n], Y[n]] = toCell(p, size);
+  }
+  for (let i = 0; i <= NU; i++) for (let j = 0; j <= NV; j++) {
+    const n = i*(NV+1)+j;
+    const a = i < NU ? n+NV+1 : n, c = i ? n-NV-1 : n;
+    const d = j < NV ? n+1 : n, e = j ? n-1 : n;
+    const ux = PX[a]-PX[c], uy = PY[a]-PY[c], uz = PZ[a]-PZ[c];
+    const vx = PX[d]-PX[e], vy = PY[d]-PY[e], vz = PZ[d]-PZ[e];
+    let nx = uy*vz-uz*vy, ny = uz*vx-ux*vz, nz = ux*vy-uy*vx;
+    const l = (Math.hypot(nx,ny,nz) || 1) * (nz < 0 ? -1 : 1);
+    nx /= l; ny /= l; nz /= l;
+    const diffuse = Math.max(0, -.45*nx + .70*ny + .55*nz);
+    let sh = .10 + .78*diffuse + (1-nz)**2*.35;
+    const u = i/NU, edge = Math.abs(j/NV*2-1);
+    sh *= .4 + .6*ease(u/.75);
+    if (u > .9) sh += .12;
+    if (edge > .85 && u <= .9) sh *= .4;
+    S[n] = clamp(sh);
+  }
+  for (let i = 0; i < NU; i++) for (let j = 0; j < NV; j++) {
+    const n = i*(NV+1)+j;
+    tri(n, n+1, n+NV+1); tri(n+1, n+NV+2, n+NV+1);
+  }
+}
+
+function tri(a, b, c) {
+  const x0 = X[a], y0 = Y[a], x1 = X[b], y1 = Y[b], x2 = X[c], y2 = Y[c];
+  const d = (y1-y2)*(x0-x2) + (x2-x1)*(y0-y2);
+  if (Math.abs(d) < 1e-6) return;
+  const right = Math.min(cols-1, Math.ceil(Math.max(x0,x1,x2)));
+  const bottom = Math.min(rows-1, Math.ceil(Math.max(y0,y1,y2)));
+  for (let y = Math.max(0, Math.floor(Math.min(y0,y1,y2))); y <= bottom; y++)
+    for (let x = Math.max(0, Math.floor(Math.min(x0,x1,x2))); x <= right; x++) {
+      const px = x+.5-x2, py = y+.5-y2;
+      const l0 = ((y1-y2)*px + (x2-x1)*py)/d;
+      const l1 = ((y2-y0)*px + (x0-x2)*py)/d;
+      const l2 = 1-l0-l1;
+      if (l0 < -.02 || l1 < -.02 || l2 < -.02) continue;
+      const i = y*cols+x, z = l0*PZ[a] + l1*PZ[b] + l2*PZ[c];
+      if (z > zb[i]) { zb[i] = z; sb[i] = clamp(l0*S[a] + l1*S[b] + l2*S[c]); }
+    }
+}
+
+function glyph(ci, lvl, x, y) {
+  ctx.drawImage(atlas, ci*cw, lvl*ch, cw, ch, x, y, cw, ch);
+}
+
+function render(t) {
+  const b = ease((t-.7)/4.3), yaw = t*.45;
+  const size = Math.min(cv.width*.40, cv.height*.28) * mix(.08, 1, ease(t/3.2));
+  zb.fill(-1e9); sb.fill(-1);
+  LAYERS.forEach(([k], layer) => {
+    for (let i = 0; i < k; i++) petal(layer, 2*Math.PI*i/k + layer*.87, b, yaw, size);
+  });
+  const wind = t - BLOW;
+  const left = (cv.width/2 - size*1.1)/cw, span = size*2.2/cw;
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const i = y*cols+x, s = sb[i];
+    if (s < 0) continue;
+    const c = (x+y*3) % WORD.length, l = s*(LEVELS-1)|0;
+    // ветер доходит до левого края раньше, чем до правого; край неровный
+    if (wind > 3.2*clamp((x-left)/span) + noise[i]*.6 + Math.sin(y*.35)*.25 + .25) {
+      if (!gone[i]) { // буква отрывается и улетает
+        gone[i] = 1;
+        parts.push({
+          x: x*cw, y: y*ch, c, l, born: t,
+          vx: (2+Math.random()*8)*cw, vy: -Math.random()*7*cw,
+          ph: Math.random()*7, life: 1 + Math.random()*1.2
+        });
+      }
+      continue;
+    }
+    glyph(c, l, x*cw, y*ch);
+  }
+  if (b > .6) { // жёлтая сердцевина
+    const [x, y] = toCell(view(0, .12, 0, yaw), size);
+    core = [x*cw, y*ch];
+    drawCore(clamp(Math.min((b-.6)/.4, 1 - (wind-1.8))));
+  }
+}
+
+function drawCore(alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = '#ffe14a'; ctx.shadowColor = '#ffd000'; ctx.shadowBlur = cw*3;
+  ctx.beginPath(); ctx.arc(core[0], core[1], cw*.7, 0, 7); ctx.fill();
+  ctx.restore();
+}
+
+function scatter() {
+  parts = [];
+  let left = cols, right = 0;
+  for (let i = 0; i < sb.length; i++) if (sb[i] >= 0) {
+    left = Math.min(left, i%cols); right = Math.max(right, i%cols);
+  }
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    const s = sb[y*cols+x];
+    if (s >= 0) parts.push({
+      x: x*cw, y: y*ch, c: (x+y*3) % WORD.length, l: s*(LEVELS-1)|0,
+      // d — когда до буквы дойдёт ветер: слева раньше, край неровный
+      d: 3.2*(x-left)/(right-left || 1) + Math.random()*.6 + Math.sin(y*.35)*.25 + .25,
+      vx: (2+Math.random()*8)*cw, vy: -Math.random()*7*cw,
+      ph: Math.random()*7, life: 1 + Math.random()*1.2
+    });
+  }
+}
+
+let last = start;
+function frame(now) {
+  const t = ((now-start)/1000) % LOOP, dt = Math.min(.05, (now-last)/1000);
+  last = now;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (t < BLOW && parts.length) { parts = []; gone.fill(0); } // новый круг
+  if (t < BLOW + 4.6) render(t); // остаток цветка продолжает крутиться
+  for (const p of parts) {
+    const age = t - p.born;
+    if (age > p.life) continue;
+    p.vx += 22*cw*dt;
+    p.x += p.vx*dt;
+    p.y += (p.vy + Math.sin(age*6+p.ph)*8*cw)*dt;
+    ctx.globalAlpha = clamp(1 - age/p.life);
+    glyph(p.c, p.l, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+  // свечение
+  const a = g1.getContext('2d'), b = g2.getContext('2d');
+  a.clearRect(0, 0, g1.width, g1.height); a.drawImage(cv, 0, 0, g1.width, g1.height);
+  b.clearRect(0, 0, g2.width, g2.height); b.drawImage(g1, 0, 0, g2.width, g2.height);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = .7;
+  ctx.drawImage(g2, 0, 0, cv.width, cv.height);
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+  requestAnimationFrame(frame);
+}
+
+addEventListener('resize', resize);
+addEventListener('pointerdown', () => {
+  start = performance.now();
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.impactOccurred('light');
+});
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
